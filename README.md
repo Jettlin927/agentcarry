@@ -15,7 +15,9 @@ for state that cannot be transferred.
 > Status: v0.1 implementation and benchmark validation. Codex → Claude Code
 > supports both audited `--dry-run` preparation and confirmed interactive launch.
 
-[简体中文](README.zh-CN.md)
+**TypeScript · Node.js 22+ · Vitest · Windows / macOS / Linux**
+
+[简体中文](README.zh-CN.md) · [Product boundary](docs/decisions/0001-product-boundary.md) · [Compatibility](docs/compatibility.md) · [Benchmark report](benchmark/runs/2026-07-21-cc-switch-gpt-5.6-sol/final/REPORT.md) · [Security](SECURITY.md)
 
 ## Why AgentCarry
 
