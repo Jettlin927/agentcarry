@@ -6,7 +6,7 @@ import type {
 } from "../adapters/source-reader.js";
 import { redactSensitive } from "../security/redact.js";
 import { workspaceDigest, type CollectedWorkspaceEvidence } from "../workspace/collect-workspace.js";
-import { deriveNextAction, resultOutcome, type DerivedActionFact } from "./derive-next-action.js";
+import { deriveNextAction, resultOutcome, toolExitCode, type DerivedActionFact } from "./derive-next-action.js";
 import { validateWorkCapsule } from "./validate-capsule.js";
 
 export type LossSeverity = "critical" | "warning" | "info";
@@ -151,6 +151,58 @@ function commandText(event: CanonicalSourceEvent): string | undefined {
 function validationStatus(text: string | undefined): "passed" | "failed" | "unknown" {
   const outcome = text === undefined ? "unknown" : resultOutcome(text);
   return outcome === "successful" ? "passed" : outcome;
+}
+
+function excerpt(text: string, limit: number): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= limit) return text;
+  const marker = "[output abridged]";
+  if (limit < 2048) return marker;
+  const diagnostic = text.match(/^.{0,100}(?:\berror\b|\bfailed\b|异常|失败|错误).{0,240}/imu)?.[0];
+  const middle = diagnostic ? '\n' + marker + '\n' + diagnostic + '\n' + marker + '\n' : '\n' + marker + '\n';
+  const side = Math.floor((limit - Buffer.byteLength(middle)) / 2);
+  let end = side;
+  let start = bytes.length - side;
+  while ((bytes[end]! & 0xc0) === 0x80) end--;
+  while ((bytes[start]! & 0xc0) === 0x80) start++;
+  return bytes.toString("utf8", 0, end) + middle + bytes.toString("utf8", start);
+}
+
+function boundToolOutputs(capsule: WorkCapsule, losses: CapsuleLoss[]): WorkCapsule {
+  const recent = [...capsule.validations].reverse();
+  const ordered = [...new Set([...recent.slice(0, 1), ...recent.filter(v => v.status === "failed"), ...recent])];
+  const shortened = new Map<string, CapsuleValidation>();
+  let remaining = 24 * 1024;
+  for (const validation of ordered) {
+    const summary = excerpt(validation.summary, Math.min(4096, remaining));
+    remaining -= Buffer.byteLength(summary);
+    if (summary !== validation.summary) {
+      shortened.set(validation.evidenceRefs[0]!, { ...validation, summary });
+    }
+  }
+  if (shortened.size === 0) return capsule;
+  losses.push({
+    code: "TOOL_OUTPUTS_ABRIDGED",
+    severity: "warning",
+    description: shortened.size + " long tool outputs were shortened. Full results remain in the local source session.",
+    affectedFields: ["validations", "failedAttempts", "nextAction"]
+  });
+  const first = capsule.nextAction.first;
+  const latest = shortened.get(first.evidenceRefs[0]!);
+  const action = latest?.status === "failed"
+    ? "Investigate and resolve the latest failed validation"
+    : "Review the latest source result before continuing";
+  return {
+    ...capsule,
+    validations: capsule.validations.map(v => shortened.get(v.evidenceRefs[0]!) ?? v),
+    failedAttempts: capsule.failedAttempts.map(attempt => {
+      const validation = shortened.get(attempt.evidenceRefs[0]!);
+      return validation ? { ...attempt, attempt: "See validation " + validation.name } : attempt;
+    }),
+    nextAction: !latest || latest.status === "passed" ? capsule.nextAction : {
+      ...capsule.nextAction, first: { ...first, text: action + " (" + latest.name + ")." }
+    }
+  };
 }
 
 function uniqueEventIds(events: readonly CanonicalSourceEvent[]): void {
@@ -353,6 +405,11 @@ export function buildWorkCapsule(
     inferred: value.inferred
   });
 
+  const resultsByCall = new Map<string, CanonicalSourceEvent | undefined>();
+  for (const event of events) {
+    if (event.kind !== "tool-result" || !event.callId) continue;
+    resultsByCall.set(event.callId, resultsByCall.has(event.callId) ? undefined : event);
+  }
   const rawCapsule: WorkCapsule = {
     schemaVersion: "2.0.0",
     source: {
@@ -402,12 +459,17 @@ export function buildWorkCapsule(
       .filter((event) => event.kind === "tool-call")
       .map((event) => ({ event, command: commandText(event) }))
       .filter((entry): entry is { event: CanonicalSourceEvent; command: string } => entry.command !== undefined)
-      .map(({ event, command }) => ({
-        command,
-        cwd: workspaceEvidence.workspace.primaryRoot,
-        ...(event.timestamp === null ? {} : { executedAt: event.timestamp }),
-        evidenceRefs: [eventEvidenceId(event)]
-      })),
+      .map(({ event, command }) => {
+        const result = event.callId ? resultsByCall.get(event.callId) : undefined;
+        const exitCode = result?.text ? toolExitCode(result.text) : undefined;
+        return {
+          command,
+          cwd: workspaceEvidence.workspace.primaryRoot,
+          ...(exitCode === undefined ? {} : { exitCode }),
+          ...(event.timestamp === null ? {} : { executedAt: event.timestamp }),
+          evidenceRefs: result ? [eventEvidenceId(event), eventEvidenceId(result)] : [eventEvidenceId(event)]
+        };
+      }),
     validations: events
       .filter((event) => event.kind === "tool-result")
       .map((event) => ({
@@ -418,7 +480,7 @@ export function buildWorkCapsule(
         evidenceRefs: [eventEvidenceId(event)]
       })),
     openQuestions: events
-      .filter((event) => event.text?.trim().match(/[?？]$/) !== null && event.text !== undefined)
+      .filter(event => event.kind !== "tool-result" && event.text?.trim().match(/[?？]$/))
       .map((event) => fact(event, eventEvidenceId(event), true)),
     evidenceRefs,
     losses,
@@ -437,7 +499,7 @@ export function buildWorkCapsule(
     });
   }
   const capsule = {
-    ...redaction.value,
+    ...boundToolOutputs(redaction.value, losses),
     losses: [...losses]
   } as WorkCapsule;
   const schemaErrors = validateWorkCapsule(capsule);

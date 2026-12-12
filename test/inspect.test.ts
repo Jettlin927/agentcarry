@@ -85,7 +85,9 @@ it("carries distinct call and result evidence through a real dry-run for both Co
       type: "custom_tool_call", call_id: "first", name: "exec_command", input: { cmd: "npm test" }
     } },
     { type: "response_item", payload: {
-      type: "custom_tool_call_output", call_id: "first", output: "11 passed, 0 failed"
+      type: "custom_tool_call_output", call_id: "first", output: {
+        output: "11 passed, 0 failed", metadata: { exit_code: 0 }
+      }
     } },
     { type: "response_item", payload: {
       type: "function_call", call_id: "second", name: "exec_command",
@@ -97,7 +99,9 @@ it("carries distinct call and result evidence through a real dry-run for both Co
   ]);
   const { stdout } = await cli("continue", "--to", "claude", "--dry-run", "--json");
   const { capsule } = JSON.parse(stdout).data;
-  expect(capsule.commands).toMatchObject([{ command: "npm test" }, { command: "npm run integration" }]);
+  expect(capsule.commands).toMatchObject([
+    { command: "npm test", exitCode: 0 }, { command: "npm run integration", exitCode: 2 }
+  ]);
   expect(capsule.validations).toMatchObject([{ status: "passed" }, { status: "failed" }]);
   expect(capsule.failedAttempts).toHaveLength(1);
   expect(capsule.nextAction.first.text).toContain("Investigate");
@@ -146,3 +150,72 @@ it("invalidates a preview when the idle session receives new messages", async ()
     ok: false, code: "TARGET_LAUNCH_PLAN_INVALID"
   });
 }, 20_000);
+
+it("keeps failure evidence and the user constraint when output exceeds the transfer budget", async () => {
+  const secret = "sk-" + "b".repeat(28);
+  const output = "Process exited with code 2\n" + "正常数据🔍\n".repeat(800)
+    + "Error: src/parser.ts:42 lost separator\n" + secret + "\n"
+    + "日志末段\n".repeat(800) + "4 failed, 70 passed";
+  const { cli, source, bytes } = await fixture([
+    { type: "event_msg", payload: { type: "agent_message", message: "Checking output." } },
+    { type: "response_item", payload: {
+      type: "function_call", name: "exec_command", call_id: "check", arguments: '{"cmd":"npm test"}'
+    } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "check", output } }
+  ]);
+  const { stdout } = await cli("continue", "--to", "claude", "--dry-run", "--json");
+  const { capsule, prompt, lossReceipt } = JSON.parse(stdout).data;
+  expect(capsule.commands[0]).toMatchObject({ command: "npm test", exitCode: 2 });
+  expect(capsule.commands[0].evidenceRefs).toContain(capsule.validations[0].evidenceRefs[0]);
+  expect(capsule.validations[0].status).toBe("failed");
+  expect(capsule.validations[0].summary).toContain("4 failed, 70 passed");
+  expect(capsule.validations[0].summary).toContain("src/parser.ts:42");
+  expect(capsule.nextAction.first.text).toContain("Investigate");
+  expect(prompt).toContain("Fix parsing.");
+  expect(prompt).toContain("src/parser.ts:42");
+  expect(prompt).not.toContain("\uFFFD");
+  expect(stdout).not.toContain(secret);
+  expect(Buffer.byteLength(prompt)).toBeLessThan(10_000);
+  expect(lossReceipt.losses.map((item: { code: string }) => item.code)).toEqual(
+    expect.arrayContaining(["TOOL_OUTPUTS_ABRIDGED", "SENSITIVE_VALUES_REDACTED"])
+  );
+  expect(await readFile(source, "utf8")).toBe(bytes);
+}, 20_000);
+
+it("bounds a long handoff without dropping any command, status or evidence reference", async () => {
+  const events = [];
+  for (let i = 0; i < 32; i++) {
+    const failed = i % 8 === 7;
+    const lines = Array.from({ length: 512 }, (_, j) => "case " + i + " row " + j + " completed; parsing source\n");
+    const output = "Process exited with code " + (failed ? 1 : 0) + "\n" + lines.join("")
+      + (failed ? "Error: unexpected end of file near parser.ts:42\n" : "");
+    events.push(
+      { type: "response_item", payload: {
+        type: "function_call", call_id: String(i), name: "exec_command",
+        arguments: JSON.stringify({ cmd: "npm test -- case-" + i })
+      } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: String(i), output } }
+    );
+  }
+  const { cli, bytes } = await fixture([
+    { type: "event_msg", payload: { type: "agent_message", message: "Running validation." } },
+    ...events
+  ]);
+  const { stdout } = await cli("continue", "--to", "claude", "--dry-run", "--json");
+  const { prompt, capsule } = JSON.parse(stdout).data;
+  expect(Buffer.byteLength(bytes)).toBeGreaterThan(700_000);
+  expect(Buffer.byteLength(prompt)).toBeLessThan(48 * 1024);
+  expect(capsule.commands).toHaveLength(32);
+  expect(capsule.validations).toHaveLength(32);
+  expect(capsule.failedAttempts).toHaveLength(4);
+  const ids = new Set(capsule.evidenceRefs.map((e: { id: string }) => e.id));
+  for (let i = 0; i < 32; i++) {
+    const validation = capsule.validations[i];
+    const command = capsule.commands[i];
+    expect(command.exitCode).toBe(i % 8 === 7 ? 1 : 0);
+    expect(command.evidenceRefs).toHaveLength(2);
+    expect(command.evidenceRefs.every((id: string) => ids.has(id))).toBe(true);
+    expect(command.evidenceRefs[1]).toBe(validation.evidenceRefs[0]);
+    if (i % 8 === 7) expect(validation.summary).toContain("parser.ts:42");
+  }
+}, 25_000);
