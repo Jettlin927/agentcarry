@@ -5,8 +5,8 @@ import type {
   SourceSession
 } from "../adapters/source-reader.js";
 import { redactSensitive } from "../security/redact.js";
-import type { CollectedWorkspaceEvidence } from "../workspace/collect-workspace.js";
-import { deriveNextAction, type DerivedActionFact } from "./derive-next-action.js";
+import { workspaceDigest, type CollectedWorkspaceEvidence } from "../workspace/collect-workspace.js";
+import { deriveNextAction, resultOutcome, type DerivedActionFact } from "./derive-next-action.js";
 import { validateWorkCapsule } from "./validate-capsule.js";
 
 export type LossSeverity = "critical" | "warning" | "info";
@@ -148,20 +148,9 @@ function commandText(event: CanonicalSourceEvent): string | undefined {
   }
 }
 
-const failedPattern = /\b(?:fail(?:ed|s)?|rejected|reverted|does not|did not|still|hangs?|error)\b|失败|未通过|无效|排除|放弃|回滚|仍然|报错|错误/i;
-const passedPattern = /\b(?:pass(?:ed|es)?|success|exit code 0)\b|通过|成功/i;
-
 function validationStatus(text: string | undefined): "passed" | "failed" | "unknown" {
-  if (text === undefined) {
-    return "unknown";
-  }
-  if (failedPattern.test(text)) {
-    return "failed";
-  }
-  if (passedPattern.test(text)) {
-    return "passed";
-  }
-  return "unknown";
+  const outcome = text === undefined ? "unknown" : resultOutcome(text);
+  return outcome === "successful" ? "passed" : outcome;
 }
 
 function uniqueEventIds(events: readonly CanonicalSourceEvent[]): void {
@@ -314,18 +303,15 @@ export function buildWorkCapsule(
     });
   }
 
-  const workspaceFingerprintValue = JSON.stringify({
-    workspace: workspaceEvidence.workspace,
-    files: workspaceEvidence.files
-  });
-  const workspaceEvidenceId = `workspace:${sha256(workspaceFingerprintValue).slice(0, 24)}`;
+  const workspaceHash = workspaceDigest(workspaceEvidence);
+  const workspaceEvidenceId = `workspace:${workspaceHash.slice(0, 24)}`;
   const workspaceEvidenceRef = workspaceEvidence.workspace.git === undefined
     ? []
     : [{
         id: workspaceEvidenceId,
         kind: "git",
         locator: workspaceEvidence.workspace.primaryRoot,
-        sha256: sha256(workspaceFingerprintValue)
+        sha256: workspaceHash
       }];
   const instructionEvidenceRefs = workspaceEvidence.workspace.instructionFiles.map((instruction) => ({
     id: `instruction:${instruction.sha256.slice(0, 24)}`,
@@ -347,15 +333,18 @@ export function buildWorkCapsule(
         locator: session.path,
         sha256: options.sourceSnapshot.sha256
       }];
+  const seen = new Set<unknown>();
   const evidenceRefs = [
     ...inheritedEvidence(options.parentCapsule),
     ...sourceSnapshotEvidenceRef,
     ...currentEvidenceRefs,
     ...workspaceEvidenceRef,
     ...instructionEvidenceRefs
-  ].filter((evidence, index, all) =>
-    all.findIndex((candidate) => candidate.id === evidence.id) === index
-  );
+  ].filter(evidence => {
+    if (seen.has(evidence.id)) return false;
+    seen.add(evidence.id);
+    return true;
+  });
   const evidenceFingerprint = sha256(JSON.stringify(evidenceRefs));
   const nextAction = deriveNextAction(events);
   const actionFact = (value: DerivedActionFact): CapsuleFact => ({
@@ -380,7 +369,7 @@ export function buildWorkCapsule(
     constraints: userMessages.map((event) => fact(event, eventEvidenceId(event))),
     decisions: assistantMessages.map((event) => fact(event, eventEvidenceId(event))),
     failedAttempts: events
-      .filter((event) => event.text !== undefined && failedPattern.test(event.text))
+      .filter((event) => validationStatus(event.text) === "failed")
       .map((event) => ({
         attempt: event.text!,
         outcome: "The source marks this path as failed, rejected, reverted, or unresolved.",

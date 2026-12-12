@@ -43,6 +43,11 @@ export interface CollectedWorkspaceEvidence {
   readonly files: readonly WorkspaceFileEvidence[];
 }
 
+export function workspaceDigest(evidence: CollectedWorkspaceEvidence): string {
+  const { capturedAt, ...workspace } = evidence.workspace;
+  return createHash("sha256").update(JSON.stringify({ workspace, files: evidence.files })).digest("hex");
+}
+
 export interface CollectWorkspaceOptions {
   readonly now?: () => Date;
   readonly runGit?: GitCommandRunner;

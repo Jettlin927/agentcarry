@@ -140,17 +140,14 @@ function latestEffectiveEvent(events: readonly NextActionInputEvent[]): NextActi
 const failedResultPattern = /\b(?:fail(?:ed|s)?|rejected|reverted|does not|did not|still|hangs?|error|not implemented)\b|失败|未通过|无效|排除|放弃|回滚|仍然|报错|错误/i;
 const successfulResultPattern = /\b(?:all .+ pass(?:ed)?|pass(?:ed|es)|success|exit code 0)\b|通过|成功/i;
 
-function resultOutcome(text: string): "failed" | "successful" | "unknown" {
-  if (/\b[1-9]\d* failed\b/i.test(text)) {
+export function resultOutcome(text: string): "failed" | "successful" | "unknown" {
+  const exit = text.match(/(?:^|\n)\s*(?:process exited with code|exit code)[:\s]+(-?\d+)\b/i);
+  if (exit && Number(exit[1]) !== 0) return "failed";
+  const summary = text.replace(/\b0 (?:failed|errors?|failures?)\b|^# fail 0\s*$/gim, "");
+  if (failedResultPattern.test(summary) || /\b[1-9]\d* (?:failures?|errors?)\b/i.test(summary)) {
     return "failed";
   }
-  if (/\b0 failed\b/i.test(text) && successfulResultPattern.test(text)) {
-    return "successful";
-  }
-  if (failedResultPattern.test(text)) {
-    return "failed";
-  }
-  return successfulResultPattern.test(text) ? "successful" : "unknown";
+  return exit || successfulResultPattern.test(summary) ? "successful" : "unknown";
 }
 
 function actionFromToolResult(event: NextActionInputEvent): DerivedNextAction {

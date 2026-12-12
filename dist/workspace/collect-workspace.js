@@ -3,6 +3,10 @@ import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+export function workspaceDigest(evidence) {
+    const { capturedAt, ...workspace } = evidence.workspace;
+    return createHash("sha256").update(JSON.stringify({ workspace, files: evidence.files })).digest("hex");
+}
 export const defaultGitCommandRunner = async (args, cwd) => await new Promise((resolveResult, reject) => {
     const child = spawn("git", args, {
         cwd,

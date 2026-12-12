@@ -339,7 +339,7 @@ function contentText(value: unknown): string | undefined {
 }
 
 function eventId(path: string, lineNumber: number, event: CodexEnvelope): string {
-  const nativeId = text(event.payload?.id) ?? text(event.payload?.call_id);
+  const nativeId = text(event.payload?.id);
   if (nativeId !== undefined) {
     return nativeId;
   }
@@ -388,10 +388,10 @@ function canonicalEvents(
     const message = text(payload.message);
     return message === undefined ? [] : [{ ...base, kind: "assistant-message", text: message }];
   }
-  if (event.type === "response_item" && payload.type === "custom_tool_call") {
+  if (event.type === "response_item" && (payload.type === "custom_tool_call" || payload.type === "function_call")) {
     const toolName = text(payload.name);
     const callId = text(payload.call_id);
-    const input = contentText(payload.input);
+    const input = contentText(payload.type === "function_call" ? payload.arguments : payload.input);
     return [{
       ...base,
       kind: "tool-call",
@@ -400,7 +400,7 @@ function canonicalEvents(
       ...(input === undefined ? {} : { text: input })
     }];
   }
-  if (event.type === "response_item" && payload.type === "custom_tool_call_output") {
+  if (event.type === "response_item" && (payload.type === "custom_tool_call_output" || payload.type === "function_call_output")) {
     const callId = text(payload.call_id);
     const output = contentText(payload.output);
     return [{

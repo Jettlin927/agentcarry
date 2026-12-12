@@ -4,7 +4,7 @@ import { SourceCaptureError, SourceSelectionError } from "./adapters/source-read
 import { CapsuleBuildError, buildWorkCapsule } from "./capsule/build-capsule.js";
 import { ActiveCheckpointError, attachActiveCheckpoint } from "./checkpoint/active-checkpoint.js";
 import { ExitCode } from "./cli.js";
-import { collectWorkspaceEvidence } from "./workspace/collect-workspace.js";
+import { collectWorkspaceEvidence, workspaceDigest } from "./workspace/collect-workspace.js";
 import { diagnoseDoctor, renderDoctorReport } from "./diagnostics/doctor.js";
 function failure(exitCode, code, message, details) {
     return {
@@ -67,9 +67,52 @@ export function createAgentCarryHandlers(options = {}) {
     const collectWorkspace = options.collectWorkspace ?? collectWorkspaceEvidence;
     const createClaudeLauncher = options.createClaudeLauncher
         ?? ((targetCwd) => new ClaudeTargetLauncher({ cwd: targetCwd }));
+    const previews = new WeakMap();
+    async function captureContext(id, activity) {
+        const session = await codexReader.select({
+            cwd,
+            activity,
+            ...(id === undefined ? {} : { explicitSessionId: id })
+        });
+        const [nativeCapture, workspace] = await Promise.all([
+            codexReader.capture(session),
+            collectWorkspace(session.cwd)
+        ]);
+        return { session, nativeCapture, workspace };
+    }
     return {
-        async inspect() {
-            return failure(ExitCode.source, "INSPECT_NOT_IMPLEMENTED", "Inspect will be connected after the first continuation tracer bullet.");
+        async inspect(options) {
+            try {
+                const { session, nativeCapture, workspace } = await captureContext(options.session, "idle");
+                const { capsule, receipt } = buildWorkCapsule(session, nativeCapture.events, workspace, {
+                    sourceSnapshot: nativeCapture.snapshot
+                });
+                const { source, files, nextAction } = capsule;
+                const validations = capsule.validations.map(({ status, evidenceRefs }) => ({ status, evidenceRefs }));
+                const data = {
+                    capsuleId: capsule.lineage.capsuleId,
+                    source, workspace: capsule.workspace, files, nextAction, validations,
+                    evidenceRefs: capsule.evidenceRefs, lossReceipt: receipt
+                };
+                const human = [
+                    `Codex session ${source.sessionId}`,
+                    `Capsule    ${capsule.lineage.capsuleId}`,
+                    `Workspace  ${capsule.workspace.primaryRoot}`,
+                    `Snapshot   ${nativeCapture.snapshot.sha256}`,
+                    `Handoff    ${receipt.canContinue ? "ready" : "blocked"}`,
+                    `First      ${nextAction.first.text}`,
+                    ...nextAction.then.map(action => `Then       ${action.text}`),
+                    ...nextAction.forbiddenBefore.map(action => `Defer      ${action.text}`),
+                    `Files      ${files.length}`,
+                    ...files.map(file => `  ${file.kind}  ${file.path}`),
+                    `Checks     ${validations.length} recorded, ${validations.filter(v => v.status === "failed").length} failed`,
+                    ...receipt.losses.map(loss => `  ${loss.severity.toUpperCase()}  ${loss.code}  ${loss.description}`)
+                ].join("\n");
+                return { ok: true, data, human };
+            }
+            catch (error) {
+                return preparationFailure(error);
+            }
         },
         async prepareContinue(continueOptions) {
             const source = continueOptions.source ?? "codex";
@@ -80,17 +123,7 @@ export function createAgentCarryHandlers(options = {}) {
                 return failure(ExitCode.target, "UNSUPPORTED_TARGET", `target agent ${continueOptions.target} is not supported yet`);
             }
             try {
-                const session = await codexReader.select({
-                    cwd,
-                    activity: continueOptions.active === true ? "active" : "idle",
-                    ...(continueOptions.session === undefined
-                        ? {}
-                        : { explicitSessionId: continueOptions.session })
-                });
-                const [nativeCapture, workspace] = await Promise.all([
-                    codexReader.capture(session),
-                    collectWorkspace(session.cwd)
-                ]);
+                const { session, nativeCapture, workspace } = await captureContext(continueOptions.session, continueOptions.active === true ? "active" : "idle");
                 let capture = nativeCapture;
                 if (continueOptions.active === true) {
                     if (continueOptions.checkpointStdin === undefined) {
@@ -107,6 +140,11 @@ export function createAgentCarryHandlers(options = {}) {
                     return failure(ExitCode.criticalLoss, "CRITICAL_TRANSFER_LOSS", "Critical transfer loss stopped the handoff; review the loss receipt or retry once with --force.", { capsule: result.capsule, lossReceipt: result.receipt });
                 }
                 const prepared = createClaudeLauncher(workspace.workspace.primaryRoot).prepare(result);
+                previews.set(prepared, {
+                    session,
+                    sourceHash: nativeCapture.snapshot.sha256,
+                    workspaceHash: workspaceDigest(workspace)
+                });
                 return { ok: true, data: prepared, human: renderLaunchPreview(prepared) };
             }
             catch (error) {
@@ -118,6 +156,26 @@ export function createAgentCarryHandlers(options = {}) {
                 return failure(ExitCode.target, "TARGET_LAUNCH_PLAN_INVALID", "The prepared target launch is invalid or does not match Claude Code.");
             }
             const prepared = preparedResult.data;
+            const preview = previews.get(prepared);
+            if (preview === undefined) {
+                return failure(ExitCode.target, "TARGET_LAUNCH_PLAN_INVALID", "Prepare a fresh handoff before launching.");
+            }
+            previews.delete(prepared);
+            try {
+                const current = await collectWorkspace(preview.session.cwd);
+                if (workspaceDigest(current) !== preview.workspaceHash) {
+                    return failure(ExitCode.source, "WORKSPACE_CHANGED", "The workspace changed after preview. Review a new handoff.");
+                }
+                if (preview.session.activity === "idle") {
+                    const capture = await codexReader.capture(preview.session);
+                    if (capture.snapshot.sha256 !== preview.sourceHash || capture.snapshot.changedDuringCapture) {
+                        return failure(ExitCode.source, "SOURCE_CHANGED", "The source session changed after preview. Review a new handoff.");
+                    }
+                }
+            }
+            catch (error) {
+                return preparationFailure(error);
+            }
             const targetCwd = prepared.capsule.workspace.primaryRoot;
             if (typeof targetCwd !== "string" || targetCwd.length === 0) {
                 return failure(ExitCode.target, "TARGET_LAUNCH_PLAN_INVALID", "The prepared target launch has no workspace root.");
